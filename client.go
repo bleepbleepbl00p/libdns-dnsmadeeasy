@@ -3,7 +3,7 @@ package dnsmadeeasy
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"strings"
 	"time"
 
 	dme "github.com/john-k/dnsmadeeasy"
@@ -21,74 +21,54 @@ func (p *Provider) init(ctx context.Context) {
 }
 
 func recordFromDmeRecord(dmeRecord dme.Record) libdns.Record {
-	var rec libdns.Record
-	rec.ID = fmt.Sprint(dmeRecord.ID)
-	rec.Type = dmeRecord.Type
-	rec.Name = dmeRecord.Name
-	rec.Value = dmeRecord.Value
-	rec.TTL = time.Duration(dmeRecord.Ttl)
-
-	// TODO: enable support for SRV weight field and embedding
-	// "<port> <target>" in value when libdns releases support
-	if dmeRecord.Type == "MX" {
-		rec.Priority = uint(dmeRecord.MxLevel)
-	} else if dmeRecord.Type == "SRV" {
-		rec.Priority = uint(dmeRecord.Priority)
-		//rec.Weight = dmeRecord.Weight
-		//rec.Value = fmt.Sprintf("%d %s", dmeRecord.Port, dmeRecord.Value)
+	rr := libdns.RR{
+		Name: dmeRecord.Name,
+		Type: dmeRecord.Type,
+		TTL:  time.Duration(dmeRecord.Ttl) * time.Second,
 	}
 
+	switch dmeRecord.Type {
+	case "MX":
+		// MX Data format: "preference target"
+		rr.Data = fmt.Sprintf("%d %s", dmeRecord.MxLevel, dmeRecord.Value)
+	case "SRV":
+		// SRV Data format: "priority weight port target"
+		rr.Data = fmt.Sprintf("%d %d %d %s", dmeRecord.Priority, dmeRecord.Weight, dmeRecord.Port, dmeRecord.Value)
+	default:
+		rr.Data = dmeRecord.Value
+	}
+
+	rec, _ := rr.Parse()
 	return rec
 }
 
 func dmeRecordFromRecord(record libdns.Record) (dme.Record, error) {
+	rr := record.RR()
 	var dmeRecord dme.Record
-	var id int
-	var err error
-	// Since dmeRecord.ID is set to `json:"id,omitempty"`, this properly preserves empty values
-	if record.ID == "" {
-		id = 0
-	} else {
-		id, err = strconv.Atoi(record.ID)
-		if err != nil {
-			return dme.Record{}, err
-		}
-	}
-	dmeRecord.ID = id
-	dmeRecord.Name = record.Name
-	dmeRecord.Type = record.Type
-	dmeRecord.Value = record.Value
-	dmeRecord.Ttl = int(record.TTL.Seconds())
+
+	dmeRecord.Name = rr.Name
+	dmeRecord.Type = rr.Type
+	dmeRecord.Value = rr.Data
+	dmeRecord.Ttl = int(rr.TTL.Seconds())
 	// DNSMadeEasy fails to accept zero TTL, so use a default value
 	if dmeRecord.Ttl == 0 {
 		dmeRecord.Ttl = 120
 	}
 	// Likewise, DNSMadeEasy doesn't accept a blank GtdLocation
 	dmeRecord.GtdLocation = "DEFAULT"
-	if record.Type == "MX" {
-		dmeRecord.MxLevel = int(record.Priority)
-	} else if record.Type == "SRV" {
-		dmeRecord.Priority = int(record.Priority)
-		/*
-			// TODO: enable support for SRV weight field and extracting
-			// "<port> <target>" from value when libdns releases support
-			dmeRecord.Weight = record.Weight
-			fields := strings.Fields(record.Value)
-			if len(fields) != 2 {
-				return dme.Record{}, fmt.Errorf("malformed SRV value '%s'; expected: '<port> <target>'", record.Value)
-			}
 
-			port, err := strconv.Atoi(fields[0])
-			if err != nil {
-				return dme.Record{}, fmt.Errorf("invalid port %s: %v", fields[0], err)
-			}
-			if port < 0 {
-				return dme.Record{}, fmt.Errorf("port cannot be < 0: %d", port)
-			}
-			dmeRecord.Port = port
-			dmeRecord.Value = fields[1]
-		*/
+	// Handle MX/SRV — extract structured fields from typed records
+	switch rec := record.(type) {
+	case libdns.MX:
+		dmeRecord.MxLevel = int(rec.Preference)
+		dmeRecord.Value = strings.TrimSuffix(rec.Target, ".")
+	case libdns.SRV:
+		dmeRecord.Priority = int(rec.Priority)
+		dmeRecord.Weight = int(rec.Weight)
+		dmeRecord.Port = int(rec.Port)
+		dmeRecord.Value = strings.TrimSuffix(rec.Target, ".")
+		dmeRecord.Name = rec.Name
 	}
-	return dmeRecord, nil
 
+	return dmeRecord, nil
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -98,69 +97,52 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 	defer p.mutex.Unlock()
 	p.init(ctx)
 
-	// first, get the ID for our zone name -- dnsmadeeasy doesn't use the trailing dot
 	zoneId, err := p.client.IdForDomain(strings.TrimRight(zone, "."))
 	if err != nil {
 		return nil, err
 	}
 
-	// get an array of DNSMadeEasy Records for our zone
 	dmeRecords, err := p.client.EnumerateRecords(zoneId)
 	if err != nil {
 		return nil, err
 	}
 
-	// split our input records into those that need updating and those that need creating.
-	// if an ID is not provided in the record, try to match based on Type and Name
-	var existingRecords []libdns.Record
+	var dmeRecordsToUpdate []dme.Record
 	var newRecords []libdns.Record
+
 	for _, record := range records {
+		rr := record.RR()
 		foundIdx := slices.IndexFunc(dmeRecords, func(dmeRecord dme.Record) bool {
-			if record.ID != "0" && record.ID != "" {
-				return fmt.Sprint(dmeRecord.ID) == record.ID
-			} else {
-				return record.Type == dmeRecord.Type && record.Name == dmeRecord.Name
-			}
+			return rr.Type == dmeRecord.Type && rr.Name == dmeRecord.Name
 		})
 		if foundIdx == -1 {
 			newRecords = append(newRecords, record)
 		} else {
-			record.ID = fmt.Sprint(dmeRecords[foundIdx].ID)
-			existingRecords = append(existingRecords, record)
+			dmeRec, err := dmeRecordFromRecord(record)
+			if err != nil {
+				fmt.Printf("Could not convert %s record for %s: %s", rr.Type, rr.Name, err)
+				continue
+			}
+			dmeRec.ID = dmeRecords[foundIdx].ID
+			dmeRecordsToUpdate = append(dmeRecordsToUpdate, dmeRec)
 		}
 	}
 
-	var dmeRecordsToUpdate []dme.Record
-	for _, record := range existingRecords {
-		newRecord, err := dmeRecordFromRecord(record)
-		if err != nil {
-			fmt.Printf("Could not convert %s record for %s: %s", record.Type, record.Name, err)
-			continue
-		}
-		dmeRecordsToUpdate = append(dmeRecordsToUpdate, newRecord)
-	}
-
-	// update existing records
-	// Note: this is performed first so that we don't leave our request
-	// in a half-applied state
 	updatedDmeRecords, err := p.client.UpdateRecords(zoneId, dmeRecordsToUpdate)
 	if err != nil {
 		return nil, err
 	}
 
-	// convert the DME Records to libdns records
 	var updatedRecords []libdns.Record
 	for _, record := range updatedDmeRecords {
 		updatedRecords = append(updatedRecords, recordFromDmeRecord(record))
 	}
 
-	// create new records
 	createdRecords, err := createRecords(p.client, zone, newRecords)
 	if err != nil {
 		return nil, err
 	}
 
-	// TODO: hopefully record ordering in the array isn't important
 	return append(updatedRecords, createdRecords...), nil
 }
 
@@ -170,45 +152,41 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 	defer p.mutex.Unlock()
 	p.init(ctx)
 
-	// first, get the ID for our zone name -- dnsmadeeasy doesn't use the trailing dot
 	zoneId, err := p.client.IdForDomain(strings.TrimRight(zone, "."))
 	if err != nil {
 		return nil, err
 	}
 
-	// convert an array of records into an array of integer
-	// record ID to pass to the DME library
-	var recordsToDelete []int
-	for _, record := range records {
-		id, err := strconv.Atoi(record.ID)
-		if err != nil {
-			fmt.Printf("Could not convert id '%s' to integer", record.ID)
-			continue
-		}
-		recordsToDelete = append(recordsToDelete, id)
-	}
-
-	deletedRecords, err := p.client.DeleteRecords(zoneId, recordsToDelete)
+	allDmeRecords, err := p.client.EnumerateRecords(zoneId)
 	if err != nil {
 		return nil, err
 	}
 
-	var returnRecords []libdns.Record
-	for _, id := range deletedRecords {
-		// find our deleted records ID in the original array argument
-		recordId := slices.IndexFunc(records, func(rec libdns.Record) bool {
-			return rec.ID == fmt.Sprint(id)
-		})
-		if recordId == -1 {
-			fmt.Printf("Could not find record id %d in supplied list of libdns.Record\n", id)
-			continue
-		}
+	var idsToDelete []int
+	var deletedRecords []libdns.Record
 
-		// add the full record to the array to be returned
-		returnRecords = append(returnRecords, records[recordId])
+	for _, record := range records {
+		rr := record.RR()
+		for _, dmeRec := range allDmeRecords {
+			dmeRR := recordFromDmeRecord(dmeRec).RR()
+			if rr.Type == dmeRR.Type && rr.Name == dmeRR.Name {
+				if rr.Data != "" && rr.Data != dmeRR.Data {
+					continue
+				}
+				idsToDelete = append(idsToDelete, dmeRec.ID)
+				deletedRecords = append(deletedRecords, recordFromDmeRecord(dmeRec))
+			}
+		}
 	}
 
-	return returnRecords, nil
+	if len(idsToDelete) > 0 {
+		_, err = p.client.DeleteRecords(zoneId, idsToDelete)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return deletedRecords, nil
 }
 
 // Interface guards
